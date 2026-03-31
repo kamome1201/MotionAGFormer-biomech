@@ -1,0 +1,34 @@
+.idea
+*.tar.xz
+*.pyc
+wandb
+checkpoint/*.pth.tr
+# demo artifacts
+demo/output/
+demo/video/*.mp4
+demo/video/*.avi
+demo/video/*.mov
+
+# data
+data/motion3d/
+data/motion2d/
+
+# outputs
+results/
+biomech_eval/
+checkpoint/
+
+# numpy / model files
+*.npy
+*.npz
+*.pth
+*.tr
+*.pkl
+
+# python cache
+__pycache__/
+*.pyc
+
+# macOS junk
+.DS_Store
+**/__MACOSX/
