@@ -303,3 +303,62 @@ def loss_limb_const_relative(x, eps=1e-8):
     mean_lens = limb_lens.mean(dim=1, keepdim=True)  # (N, 1, 16)
     rel_err = torch.abs(limb_lens - mean_lens) / (mean_lens + eps)
     return torch.mean(rel_err)
+
+
+# ===== ===== ===== [added as follows 20260409] ===== ===== =====
+def _safe_norm(x, dim=-1, eps=1e-8):
+    return torch.sqrt(torch.clamp(torch.sum(x * x, dim=dim), min=eps))
+
+
+def joint_angle_deg(a, b, c, eps=1e-8):
+    """
+    3点 a-b-c のなす角 ABC を degree で返す
+    a, b, c: (..., 3)
+    return: (...,)
+    """
+    ba = a - b
+    bc = c - b
+
+    ba_norm = _safe_norm(ba, dim=-1, eps=eps).unsqueeze(-1)
+    bc_norm = _safe_norm(bc, dim=-1, eps=eps).unsqueeze(-1)
+
+    ba_unit = ba / ba_norm
+    bc_unit = bc / bc_norm
+
+    cos_theta = torch.sum(ba_unit * bc_unit, dim=-1)
+    cos_theta = torch.clamp(cos_theta, -1.0 + 1e-6, 1.0 - 1e-6)
+    theta = torch.rad2deg(torch.acos(cos_theta))
+    return theta
+
+
+def loss_joint_angle_range(x, angle_specs=None):
+    """
+    GT非依存の関節角度範囲 loss
+    x: (N, T, 17, 3)
+
+    angle_specs:
+      (name, idx_a, idx_b, idx_c, min_deg, max_deg)
+    """
+    if angle_specs is None:
+        angle_specs = [
+            ("left_elbow", 11, 12, 13, 5.0, 175.0),
+            ("right_elbow", 14, 15, 16, 5.0, 175.0),
+            ("left_knee", 4, 5, 6, 5.0, 175.0),
+            ("right_knee", 1, 2, 3, 5.0, 175.0),
+        ]
+
+    losses = []
+    for _, ia, ib, ic, min_deg, max_deg in angle_specs:
+        a = x[:, :, ia, :]   # (N, T, 3)
+        b = x[:, :, ib, :]
+        c = x[:, :, ic, :]
+        theta = joint_angle_deg(a, b, c)  # (N, T)
+
+        lower = F.relu(min_deg - theta)
+        upper = F.relu(theta - max_deg)
+        losses.append(lower + upper)
+
+    if len(losses) == 0:
+        return torch.zeros((), device=x.device)
+
+    return torch.mean(torch.stack(losses, dim=0))

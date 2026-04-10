@@ -9,7 +9,7 @@ from torch import optim
 from tqdm import tqdm
 
 from loss.pose3d import loss_mpjpe, n_mpjpe, loss_velocity, loss_limb_var, loss_limb_gt, loss_angle, \
-    loss_angle_velocity
+    loss_angle_velocity, loss_limb_const, loss_limb_sym, loss_joint_angle_range # ===== ===== ===== [changed as follows 20260409] ===== ===== =====
 from loss.pose3d import jpe as calculate_jpe
 from loss.pose3d import p_mpjpe as calculate_p_mpjpe
 from loss.pose3d import mpjpe as calculate_mpjpe
@@ -26,7 +26,7 @@ from utils.learning import load_model, AverageMeter, decay_lr_exponentially
 from utils.tools import count_param_numbers
 from utils.data import Augmenter2D
 
-# ===== ===== ===== [added as follows 20260403] ===== ===== =====
+# ===== ===== ===== [added as follows 20260406] ===== ===== =====
 BONES = [
     (0, 1), (1, 2), (2, 3),
     (0, 4), (4, 5), (5, 6),
@@ -35,45 +35,36 @@ BONES = [
     (8, 14), (14, 15), (15, 16),
 ]
 
-
 def get_bone_lengths(x, bones=BONES):
     """
     x: (B, T, J, 3)
     return: (B, n_bones)
-    各サンプルについて、時間平均した骨長を返す
+    各サンプルの時間平均骨長
     """
     lengths = []
     for p, c in bones:
-        v = x[:, :, c, :] - x[:, :, p, :]      # (B, T, 3)
-        l = torch.norm(v, dim=-1)              # (B, T)
-        l = l.mean(dim=1)                      # (B,)
+        v = x[:, :, c, :] - x[:, :, p, :]
+        l = torch.norm(v, dim=-1).mean(dim=1)   # (B,)
         lengths.append(l)
-    return torch.stack(lengths, dim=-1)        # (B, n_bones)
+    return torch.stack(lengths, dim=-1)         # (B, n_bones)
 
 
 def enforce_bone_length(x, target_lengths, bones=BONES):
     """
     x: (B, T, J, 3)
     target_lengths: (B, n_bones)
-    return: (B, T, J, 3)
-
-    注意:
-    - 親→子の順に骨長を固定する
-    - x_new の更新済み親関節を使って子関節を再配置する
     """
     x_new = x.clone()
-
     for bone_idx, (p, c) in enumerate(bones):
-        parent = x_new[:, :, p, :]                                 # (B, T, 3)
-        child = x_new[:, :, c, :]                                  # (B, T, 3)
-        v = child - parent                                         # (B, T, 3)
-        v_norm = v / (torch.norm(v, dim=-1, keepdim=True) + 1e-8)  # (B, T, 3)
-
-        L = target_lengths[:, bone_idx].view(-1, 1, 1)             # (B, 1, 1)
+        parent = x_new[:, :, p, :]
+        child = x_new[:, :, c, :]
+        v = child - parent
+        v_norm = v / (torch.norm(v, dim=-1, keepdim=True) + 1e-8)
+        L = target_lengths[:, bone_idx].view(-1, 1, 1)
         x_new[:, :, c, :] = parent + v_norm * L
-
     return x_new
-# ===== ===== ===== [added as above 20260403] ===== ===== =====
+
+# ===== ===== ===== [added as above 20260406] ===== ===== =====
 
 def parse_args():
     parser = argparse.ArgumentParser()
@@ -90,9 +81,52 @@ def parse_args():
     parser.add_argument('--wandb-run-id', default=None, type=str)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--eval-only', action='store_true')
+
+    # ===== ===== ===== [added as follows 20260406] ===== ===== =====
+    parser.add_argument('--lambda_lc', type=float, default=0.0)
+    parser.add_argument('--lambda_ls', type=float, default=0.0)
+    parser.add_argument('--use_hard_constraint', action='store_true')
+
+    parser.add_argument('--lambda_lv', type=float, default=0.0)
+    parser.add_argument('--lambda_lg', type=float, default=0.0)
+    parser.add_argument('--lambda_a', type=float, default=0.0)
+    parser.add_argument('--lambda_av', type=float, default=0.0)
+
+    parser.add_argument('--lambda_ar', type=float, default=0.0)
+    parser.add_argument('--use_motion_fusion', action='store_true',
+                    help='use motion-aware fusion')
+    # ===== ===== ===== [added as above 20260406] ===== ===== =====
+
     opts = parser.parse_args()
     return opts
 
+# ===== ===== ===== [added as follows 20260406] ===== ===== =====
+def make_run_tag(args):
+    parts = [args.name]
+
+    if getattr(args, "use_hard_constraint", False):
+        parts.append("hard_gtbone")
+
+    if getattr(args, "lambda_lv", 0.0) > 0:
+        parts.append(f"lv{args.lambda_lv:g}")
+    if getattr(args, "lambda_lg", 0.0) > 0:
+        parts.append(f"lg{args.lambda_lg:g}")
+    if getattr(args, "lambda_a", 0.0) > 0:
+        parts.append(f"a{args.lambda_a:g}")
+    if getattr(args, "lambda_ar", 0.0) > 0:# ===== ===== ===== [added in 20260406] ===== ===== =====
+        parts.append(f"ar{args.lambda_ar:g}")# ===== ===== ===== [added in 20260406] ===== ===== =====
+    if getattr(args, "lambda_av", 0.0) > 0:
+        parts.append(f"av{args.lambda_av:g}")
+    if getattr(args, "lambda_lc", 0.0) > 0:
+        parts.append(f"lc{args.lambda_lc:g}")
+    if getattr(args, "lambda_ls", 0.0) > 0:
+        parts.append(f"ls{args.lambda_ls:g}")
+
+    if len(parts) == 1:
+        parts.append("base")
+
+    return "_".join(parts)
+# ===== ===== ===== [added as above 20260406] ===== ===== =====
 
 def train_one_epoch(args, model, train_loader, optimizer, device, losses):
     model.train()
@@ -110,7 +144,8 @@ def train_one_epoch(args, model, train_loader, optimizer, device, losses):
             target_lengths = get_bone_lengths(y)  # (B, 16)
 
         pred = model(x)  # (N, T, 17, 3)
-        pred = enforce_bone_length(pred, target_lengths)
+        if args.use_hard_constraint:
+            pred = enforce_bone_length(pred, target_lengths)
 
         optimizer.zero_grad()
 
@@ -119,34 +154,63 @@ def train_one_epoch(args, model, train_loader, optimizer, device, losses):
         loss_3d_velocity = loss_velocity(pred, y)
         loss_lv = loss_limb_var(pred)
         loss_lg = loss_limb_gt(pred, y)
+        loss_lc = loss_limb_const(pred) # ===== ===== ===== [added in 20260406] ===== ===== =====
+        loss_ls = loss_limb_sym(pred) # ===== ===== ===== [added in 20260406] ===== ===== =====
         loss_a = loss_angle(pred, y)
         loss_av = loss_angle_velocity(pred, y)
-
+        loss_ar = loss_joint_angle_range(pred) # ===== ===== ===== [added in 20260409] ===== ===== =====
+        
         loss_total = loss_3d_pos + \
                     args.lambda_scale * loss_3d_scale + \
                     args.lambda_3d_velocity * loss_3d_velocity + \
                     args.lambda_lv * loss_lv + \
                     args.lambda_lg * loss_lg + \
+                    args.lambda_lc * loss_lc + \
+                    args.lambda_ls * loss_ls + \
                     args.lambda_a * loss_a + \
-                    args.lambda_av * loss_av
+                    args.lambda_av * loss_av + \
+                    args.lambda_ar * loss_ar
+
 
         losses['3d_pose'].update(loss_3d_pos.item(), batch_size)
         losses['3d_scale'].update(loss_3d_scale.item(), batch_size)
         losses['3d_velocity'].update(loss_3d_velocity.item(), batch_size)
         losses['lv'].update(loss_lv.item(), batch_size)
         losses['lg'].update(loss_lg.item(), batch_size)
+        losses['lc'].update(loss_lc.item(), batch_size)
+        losses['ls'].update(loss_ls.item(), batch_size)
         losses['angle'].update(loss_a.item(), batch_size)
         losses['angle_velocity'].update(loss_av.item(), batch_size)
+        losses['angle_range'].update(loss_ar.item(), batch_size)# ===== ===== ===== [added in 20260409] ===== ===== =====
         losses['total'].update(loss_total.item(), batch_size)
+
+        """
+        print(
+            f"[LOSS] "
+            f"pose={losses['3d_pose'].avg:.6f} "
+            f"scale={losses['3d_scale'].avg:.6f} "
+            f"vel={losses['3d_velocity'].avg:.6f} "
+            f"lv={losses['lv'].avg:.6f} "
+            f"lg={losses['lg'].avg:.6f} "
+            f"lc={losses['lc'].avg:.6f} "
+            f"ls={losses['ls'].avg:.6f} "
+            f"total={losses['total'].avg:.6f}"
+        )
+        """
 
         loss_total.backward()
         optimizer.step()
 
 
+# ===== ===== ===== [added as follows 20260406] ===== ===== =====
 def evaluate(args, model, test_loader, datareader, device):
     print("[INFO] Evaluation")
     results_all = []
+    biomech_pred_clips = []
+    biomech_gt_clips = []
     model.eval()
+# ===== ===== ===== [added as above 20260406] ===== ===== =====
+
     with torch.no_grad():
         for x, y in tqdm(test_loader):
             x, y = x.to(device), y.to(device)
@@ -163,16 +227,19 @@ def evaluate(args, model, test_loader, datareader, device):
                 batch_input_flip = flip_data(x)
 
                 predicted_3d_pos_1 = model(x)
-                predicted_3d_pos_1 = enforce_bone_length(predicted_3d_pos_1, target_lengths)
+                if args.use_hard_constraint:
+                    predicted_3d_pos_1 = enforce_bone_length(predicted_3d_pos_1, target_lengths)
 
                 predicted_3d_pos_flip = model(batch_input_flip)
-                predicted_3d_pos_flip = enforce_bone_length(predicted_3d_pos_flip, target_lengths)
+                if args.use_hard_constraint:
+                    predicted_3d_pos_flip = enforce_bone_length(predicted_3d_pos_flip, target_lengths)
 
                 predicted_3d_pos_2 = flip_data(predicted_3d_pos_flip)  # Flip back
                 predicted_3d_pos = (predicted_3d_pos_1 + predicted_3d_pos_2) / 2
             else:
                 predicted_3d_pos = model(x)
-                predicted_3d_pos = enforce_bone_length(predicted_3d_pos, target_lengths)
+                if args.use_hard_constraint:
+                    predicted_3d_pos = enforce_bone_length(predicted_3d_pos, target_lengths)
 
             if args.root_rel:
                 predicted_3d_pos[:, :, 0, :] = 0  # [N,T,17,3]
@@ -238,6 +305,12 @@ def evaluate(args, model, test_loader, datareader, device):
         # Root-relative Errors
         pred = pred - pred[:, 0:1, :]
         gt = gt - gt[:, 0:1, :]
+        
+        # ===== ===== ===== [added as follows 20260406] ===== ===== =====
+        biomech_pred_clips.append(pred.copy())
+        biomech_gt_clips.append(gt.copy())
+        # ===== ===== ===== [added as above 20260406] ===== ===== =====
+        
         err1 = calculate_mpjpe(pred, gt)
         jpe = calculate_jpe(pred, gt)
         for joint_idx in range(args.num_joints):
@@ -282,6 +355,21 @@ def evaluate(args, model, test_loader, datareader, device):
     assert round(e1, 4) == round(np.mean(joint_errors), 4), f"MPJPE {e1:.4f} is not equal to mean of joint errors {np.mean(joint_errors):.4f}"
     acceleration_error = np.mean(np.array(final_result_acceleration))
     e2 = np.mean(np.array(final_result_procrustes))
+
+    # ===== ===== ===== [added as follows 20260406] ===== ===== =====
+    biomech_pred_clips = np.stack(biomech_pred_clips, axis=0)
+    biomech_gt_clips = np.stack(biomech_gt_clips, axis=0)
+
+    os.makedirs("results", exist_ok=True)
+    run_tag = make_run_tag(args)
+
+    np.save(os.path.join("results", f"{run_tag}_pred.npy"), biomech_pred_clips)
+    np.save(os.path.join("results", f"{run_tag}_gt.npy"), biomech_gt_clips)
+
+    print(f"[INFO] Saved biomech pred: results/{run_tag}_pred.npy")
+    print(f"[INFO] Saved biomech gt:   results/{run_tag}_gt.npy")
+    # ===== ===== ===== [added as above 20260406] ===== ===== =====
+
     print('Protocol #1 Error (MPJPE):', e1, 'mm')
     print('Acceleration error:', acceleration_error, 'mm/s^2')
     print('Protocol #2 Error (P-MPJPE):', e2, 'mm')
@@ -389,7 +477,7 @@ def train(args, opts):
             exit()
 
         print(f"[INFO] epoch {epoch}")
-        loss_names = ['3d_pose', '3d_scale', '2d_proj', 'lg', 'lv', '3d_velocity', 'angle', 'angle_velocity', 'total']
+        loss_names = ['3d_pose', '3d_scale', '2d_proj', 'lg', 'lv', 'lc', 'ls', '3d_velocity', 'angle', 'angle_velocity', 'angle_range', 'total']
         losses = {name: AverageMeter() for name in loss_names}
 
         train_one_epoch(args, model, train_loader, optimizer, device, losses)
@@ -413,8 +501,11 @@ def train(args, opts):
                 'train/loss_2d_proj': losses['2d_proj'].avg,
                 'train/loss_lg': losses['lg'].avg,
                 'train/loss_lv': losses['lv'].avg,
+                'train/loss_lc': losses['lc'].avg,
+                'train/loss_ls': losses['ls'].avg,
                 'train/loss_angle': losses['angle'].avg,
                 'train/angle_velocity': losses['angle_velocity'].avg,
+                'train/loss_angle_range': losses['angle_range'].avg, # ===== ===== ===== [added in 20260409] ===== ===== =====
                 'train/total': losses['total'].avg,
                 'eval/mpjpe': mpjpe,
                 'eval/acceleration_error': acceleration_error,
@@ -443,6 +534,19 @@ def main():
     torch.backends.cudnn.benchmark = False
     args = get_config(opts.config)
     
+# ===== ===== ===== [added as follows 20260406] ===== ===== =====
+    # CLIで渡した値を config に上書き
+    args.lambda_lc = opts.lambda_lc
+    args.lambda_ls = opts.lambda_ls
+    args.lambda_lv = opts.lambda_lv
+    args.lambda_lg = opts.lambda_lg
+    args.lambda_a = opts.lambda_a
+    args.lambda_av = opts.lambda_av
+    args.lambda_ar = opts.lambda_ar
+    args.use_motion_fusion = opts.use_motion_fusion
+    args.use_hard_constraint = opts.use_hard_constraint
+# ===== ===== ===== [added as above 20260406] ===== ===== =====
+
     train(args, opts)
 
 

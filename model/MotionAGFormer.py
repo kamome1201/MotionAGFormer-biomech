@@ -72,7 +72,8 @@ class MotionAGFormerBlock(nn.Module):
 
     def __init__(self, dim, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop=0., drop_path=0.,
                  num_heads=8, use_layer_scale=True, qkv_bias=False, qk_scale=None, layer_scale_init_value=1e-5,
-                 use_adaptive_fusion=True, hierarchical=False, use_temporal_similarity=True,
+                 # use_adaptive_fusion=True, hierarchical=False, use_temporal_similarity=True, # ===== ===== ===== [changed in 20260409] ===== ===== =====
+                 use_adaptive_fusion=True, use_motion_fusion=False, hierarchical=False, use_temporal_similarity=True,
                  temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243):
         super().__init__()
         self.hierarchical = hierarchical
@@ -124,10 +125,23 @@ class MotionAGFormerBlock(nn.Module):
                                                 neighbour_num=neighbour_num,
                                                 n_frames=n_frames)
 
+
+# ===== ===== ===== [added as follows 20260409] ===== ===== =====
+#        self.use_adaptive_fusion = use_adaptive_fusion
+#        if self.use_adaptive_fusion:
+#            self.fusion = nn.Linear(dim * 2, 2)
+#            self._init_fusion()
+
         self.use_adaptive_fusion = use_adaptive_fusion
+        self.use_motion_fusion = use_motion_fusion
+
         if self.use_adaptive_fusion:
-            self.fusion = nn.Linear(dim * 2, 2)
+            fusion_in_dim = dim * 2 + 1 if self.use_motion_fusion else dim * 2
+            self.fusion = nn.Linear(fusion_in_dim, 2)
             self._init_fusion()
+
+# ===== ===== ===== [added as above 20260409] ===== ===== =====
+
 
     def _init_fusion(self):
         self.fusion.weight.data.fill_(0)
@@ -149,20 +163,47 @@ class MotionAGFormerBlock(nn.Module):
 
         if self.hierarchical:
             x = torch.cat((x_attn, x_graph), dim=-1)
+
+# ===== ===== ===== [added as follows 20260409] ===== ===== =====
+#        elif self.use_adaptive_fusion:
+#            alpha = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+#            alpha = self.fusion(alpha)
+#            alpha = alpha.softmax(dim=-1)
+#            x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
         elif self.use_adaptive_fusion:
-            alpha = torch.cat((x_attn, x_graph), dim=-1)
-            alpha = self.fusion(alpha)
+            if self.use_motion_fusion:
+                motion_mag = self._compute_motion_mag(x)
+                alpha_in = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+            else:
+                alpha_in = torch.cat((x_attn, x_graph), dim=-1)
+
+            alpha = self.fusion(alpha_in)
             alpha = alpha.softmax(dim=-1)
             x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
+# ===== ===== ===== [added as avobe 20260409] ===== ===== =====
+
         else:
             x = (x_attn + x_graph) * 0.5
 
         return x
 
+# ===== ===== ===== [added as follows 20260409] ===== ===== =====
+    def _compute_motion_mag(self, x):
+        """
+        x: [B, T, J, C]
+        return: [B, T, J, 1]
+        """
+        vel = x[:, 1:] - x[:, :-1]              # [B, T-1, J, C]
+        mag = torch.norm(vel, dim=-1, keepdim=True)  # [B, T-1, J, 1]
+        pad = torch.zeros_like(mag[:, :1])      # [B, 1, J, 1]
+        mag = torch.cat([pad, mag], dim=1)      # [B, T, J, 1]
+        return mag
+# ===== ===== ===== [added as above 20260409] ===== ===== =====
+
 
 def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop_rate=0., drop_path_rate=0.,
                   num_heads=8, use_layer_scale=True, qkv_bias=False, qkv_scale=None, layer_scale_init_value=1e-5,
-                  use_adaptive_fusion=True, hierarchical=False, use_temporal_similarity=True,
+                  use_adaptive_fusion=True, use_motion_fusion=False, hierarchical=False, use_temporal_similarity=True,# ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
                   temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243):
     """
     generates MotionAGFormer layers
@@ -181,6 +222,7 @@ def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., 
                                           qkv_bias=qkv_bias,
                                           qk_scale=qkv_scale,
                                           use_adaptive_fusion=use_adaptive_fusion,
+                                          use_motion_fusion=use_motion_fusion, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
                                           hierarchical=hierarchical,
                                           use_temporal_similarity=use_temporal_similarity,
                                           temporal_connection_len=temporal_connection_len,
@@ -199,7 +241,7 @@ class MotionAGFormer(nn.Module):
     """
 
     def __init__(self, n_layers, dim_in, dim_feat, dim_rep=512, dim_out=3, mlp_ratio=4, act_layer=nn.GELU, attn_drop=0.,
-                 drop=0., drop_path=0., use_layer_scale=True, layer_scale_init_value=1e-5, use_adaptive_fusion=True,
+                 drop=0., drop_path=0., use_layer_scale=True, layer_scale_init_value=1e-5, use_adaptive_fusion=True, use_motion_fusion=False, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
                  num_heads=4, qkv_bias=False, qkv_scale=None, hierarchical=False, num_joints=17,
                  use_temporal_similarity=True, temporal_connection_len=1, use_tcn=False, graph_only=False,
                  neighbour_num=4, n_frames=243):
@@ -248,6 +290,7 @@ class MotionAGFormer(nn.Module):
                                     qkv_scale=qkv_scale,
                                     layer_scale_init_value=layer_scale_init_value,
                                     use_adaptive_fusion=use_adaptive_fusion,
+                                    use_motion_fusion=use_motion_fusion, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
                                     hierarchical=hierarchical,
                                     use_temporal_similarity=use_temporal_similarity,
                                     temporal_connection_len=temporal_connection_len,
