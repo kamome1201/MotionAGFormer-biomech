@@ -45,6 +45,8 @@ def load_model(args):
                                use_layer_scale=args.use_layer_scale,
                                layer_scale_init_value=args.layer_scale_init_value,
                                use_adaptive_fusion=args.use_adaptive_fusion,
+                               use_motion_fusion=args.use_motion_fusion,# ===== ===== ===== [added this line in 20260406] ===== ===== =====
+                               use_rwkv_temporal=getattr(args, "use_rwkv_temporal", False),# ===== ===== ===== [added this line in 20260417] ===== ===== =====
                                num_heads=args.num_heads,
                                qkv_bias=args.qkv_bias,
                                qkv_scale=args.qkv_scale,

@@ -9,6 +9,7 @@ from model.modules.graph import GCN
 from model.modules.mlp import MLP
 from model.modules.tcn import MultiScaleTCN
 
+from model.modules.rwkv_block import RWKVTemporalMixer # ===== ===== ===== [added this line in 20260417] ===== ===== =====
 
 class AGFormerBlock(nn.Module):
     """
@@ -21,6 +22,7 @@ class AGFormerBlock(nn.Module):
                  temporal_connection_len=1, neighbour_num=4, n_frames=243):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
+        """
         if mixer_type == 'attention':
             self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
                                    proj_drop=drop, mode=mode)
@@ -35,6 +37,27 @@ class AGFormerBlock(nn.Module):
             self.mixer = MultiScaleTCN(in_channels=dim, out_channels=dim)
         else:
             raise NotImplementedError("AGFormer mixer_type is either attention or graph")
+        """
+        # ===== ===== ===== [added as follows 20260417] ===== ===== =====
+        if mixer_type == 'attention':
+            self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
+                                   proj_drop=drop, mode=mode)
+        elif mixer_type == 'graph':
+            self.mixer = GCN(dim, dim,
+                             num_nodes=17 if mode == 'spatial' else n_frames,
+                             neighbour_num=neighbour_num,
+                             mode=mode,
+                             use_temporal_similarity=use_temporal_similarity,
+                             temporal_connection_len=temporal_connection_len)
+        elif mixer_type == "ms-tcn":
+            self.mixer = MultiScaleTCN(in_channels=dim, out_channels=dim)
+        elif mixer_type == "rwkv":
+            assert mode == "temporal", "RWKVTemporalMixer is only for temporal mode"
+            self.mixer = RWKVTemporalMixer(dim)
+        else:
+            raise NotImplementedError("AGFormer mixer_type is either attention or graph or ms-tcn or rwkv")
+        # ===== ===== ===== [added as above 20260417] ===== ===== =====
+
         self.norm2 = nn.LayerNorm(dim)
 
         mlp_hidden_dim = int(dim * mlp_ratio)
@@ -72,8 +95,8 @@ class MotionAGFormerBlock(nn.Module):
 
     def __init__(self, dim, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop=0., drop_path=0.,
                  num_heads=8, use_layer_scale=True, qkv_bias=False, qk_scale=None, layer_scale_init_value=1e-5,
-                 # use_adaptive_fusion=True, hierarchical=False, use_temporal_similarity=True, # ===== ===== ===== [changed in 20260409] ===== ===== =====
-                 use_adaptive_fusion=True, use_motion_fusion=False, hierarchical=False, use_temporal_similarity=True,
+                 # use_adaptive_fusion=True, hierarchical=False, use_temporal_similarity=True, # ===== ===== ===== [changed in 20260417] ===== ===== =====
+                 use_adaptive_fusion=True, use_motion_fusion=False, use_rwkv_temporal=False, hierarchical=False, use_temporal_similarity=True,
                  temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243):
         super().__init__()
         self.hierarchical = hierarchical
@@ -86,12 +109,24 @@ class MotionAGFormerBlock(nn.Module):
                                          use_temporal_similarity=use_temporal_similarity,
                                          neighbour_num=neighbour_num,
                                          n_frames=n_frames)
+        """
         self.att_temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
                                           qk_scale, use_layer_scale, layer_scale_init_value,
                                           mode='temporal', mixer_type="attention",
                                           use_temporal_similarity=use_temporal_similarity,
                                           neighbour_num=neighbour_num,
                                           n_frames=n_frames)
+        """
+        # ===== ===== ===== [added as follows 20260417] ===== ===== =====
+        temporal_mixer = "rwkv" if use_rwkv_temporal else "attention"
+
+        self.att_temporal = AGFormerBlock(dim, mlp_ratio, act_layer, attn_drop, drop, drop_path, num_heads, qkv_bias,
+                                          qk_scale, use_layer_scale, layer_scale_init_value,
+                                          mode='temporal', mixer_type=temporal_mixer,
+                                          use_temporal_similarity=use_temporal_similarity,
+                                          neighbour_num=neighbour_num,
+                                          n_frames=n_frames)
+        # ===== ===== ===== [added as above 20260417] ===== ===== =====
 
         # ST Graph branch
         if graph_only:
@@ -135,8 +170,25 @@ class MotionAGFormerBlock(nn.Module):
         self.use_adaptive_fusion = use_adaptive_fusion
         self.use_motion_fusion = use_motion_fusion
 
+        # if self.use_motion_fusion:
+        #     self.motion_dim = 8
+        #     self.motion_proj = nn.Sequential(
+        #         nn.Linear(1, self.motion_dim),
+        #         nn.GELU(),
+        #         nn.Linear(self.motion_dim, self.motion_dim),
+        #     )
+
+        if self.use_motion_fusion:
+            self.motion_in_dim = 2   # vel_mag, acc_mag
+            self.motion_dim = 8
+            self.motion_proj = nn.Sequential(
+                nn.Linear(self.motion_in_dim, self.motion_dim),
+                nn.GELU(),
+                nn.Linear(self.motion_dim, self.motion_dim),
+            )
+
         if self.use_adaptive_fusion:
-            fusion_in_dim = dim * 2 + 1 if self.use_motion_fusion else dim * 2
+            fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
             self.fusion = nn.Linear(fusion_in_dim, 2)
             self._init_fusion()
 
@@ -172,8 +224,17 @@ class MotionAGFormerBlock(nn.Module):
 #            x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
         elif self.use_adaptive_fusion:
             if self.use_motion_fusion:
-                motion_mag = self._compute_motion_mag(x)
-                alpha_in = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+                #motion_mag = self._compute_motion_mag(x)
+                #alpha_in = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+
+                # motion_mag = self._compute_motion_mag(x)          # [B,T,J,1]
+                # motion_feat = self.motion_proj(motion_mag)        # [B,T,J,motion_dim]
+                # alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+
+                motion_feat_raw = self._compute_motion_features(x)   # [B,T,J,2]
+                motion_feat = self.motion_proj(motion_feat_raw)      # [B,T,J,motion_dim]
+                alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+
             else:
                 alpha_in = torch.cat((x_attn, x_graph), dim=-1)
 
@@ -188,22 +249,45 @@ class MotionAGFormerBlock(nn.Module):
         return x
 
 # ===== ===== ===== [added as follows 20260409] ===== ===== =====
-    def _compute_motion_mag(self, x):
+    # def _compute_motion_mag(self, x):
+    #     """
+    #     x: [B, T, J, C]
+    #     return: [B, T, J, 1]
+    #     """
+    #     vel = x[:, 1:] - x[:, :-1]              # [B, T-1, J, C]
+    #     mag = torch.norm(vel, dim=-1, keepdim=True)  # [B, T-1, J, 1]
+    #     pad = torch.zeros_like(mag[:, :1])      # [B, 1, J, 1]
+    #     mag = torch.cat([pad, mag], dim=1)      # [B, T, J, 1]
+    #     return mag
+
+    def _compute_motion_features(self, x):
         """
         x: [B, T, J, C]
-        return: [B, T, J, 1]
+        return: [B, T, J, 2]
+            channel 0: velocity magnitude
+            channel 1: acceleration magnitude
         """
-        vel = x[:, 1:] - x[:, :-1]              # [B, T-1, J, C]
-        mag = torch.norm(vel, dim=-1, keepdim=True)  # [B, T-1, J, 1]
-        pad = torch.zeros_like(mag[:, :1])      # [B, 1, J, 1]
-        mag = torch.cat([pad, mag], dim=1)      # [B, T, J, 1]
-        return mag
+        # velocity
+        vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+        vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
+        vel_pad = torch.zeros_like(vel_mag[:, :1])
+        vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
+
+        # acceleration
+        acc = vel[:, 1:] - vel[:, :-1]                      # [B, T-2, J, C]
+        acc_mag = torch.norm(acc, dim=-1, keepdim=True)    # [B, T-2, J, 1]
+        acc_pad = torch.zeros_like(vel_mag[:, :2])         # [B, 2, J, 1]
+        acc_mag = torch.cat([acc_pad, acc_mag], dim=1)     # [B, T, J, 1]
+
+        feat = torch.cat([vel_mag, acc_mag], dim=-1)       # [B, T, J, 2]
+        return feat
+
 # ===== ===== ===== [added as above 20260409] ===== ===== =====
 
 
 def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop_rate=0., drop_path_rate=0.,
                   num_heads=8, use_layer_scale=True, qkv_bias=False, qkv_scale=None, layer_scale_init_value=1e-5,
-                  use_adaptive_fusion=True, use_motion_fusion=False, hierarchical=False, use_temporal_similarity=True,# ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
+                  use_adaptive_fusion=True, use_motion_fusion=False, use_rwkv_temporal=False, hierarchical=False, use_temporal_similarity=True,# ===== ===== ===== [added "use_motion_fusion=False" in 20260409 and "use_rwkv_temporal=False," in 20260417] ===== ===== =====
                   temporal_connection_len=1, use_tcn=False, graph_only=False, neighbour_num=4, n_frames=243):
     """
     generates MotionAGFormer layers
@@ -223,6 +307,7 @@ def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., 
                                           qk_scale=qkv_scale,
                                           use_adaptive_fusion=use_adaptive_fusion,
                                           use_motion_fusion=use_motion_fusion, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
+                                          use_rwkv_temporal=use_rwkv_temporal, # ===== ===== ===== [added this line in 20260417] ===== ===== =====
                                           hierarchical=hierarchical,
                                           use_temporal_similarity=use_temporal_similarity,
                                           temporal_connection_len=temporal_connection_len,
@@ -241,7 +326,7 @@ class MotionAGFormer(nn.Module):
     """
 
     def __init__(self, n_layers, dim_in, dim_feat, dim_rep=512, dim_out=3, mlp_ratio=4, act_layer=nn.GELU, attn_drop=0.,
-                 drop=0., drop_path=0., use_layer_scale=True, layer_scale_init_value=1e-5, use_adaptive_fusion=True, use_motion_fusion=False, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
+                 drop=0., drop_path=0., use_layer_scale=True, layer_scale_init_value=1e-5, use_adaptive_fusion=True, use_motion_fusion=False, use_rwkv_temporal=False,# ===== ===== ===== [added "use_motion_fusion=False" in 20260409 and "use_rwkv_temporal=False," in 20260417] ===== ===== =====
                  num_heads=4, qkv_bias=False, qkv_scale=None, hierarchical=False, num_joints=17,
                  use_temporal_similarity=True, temporal_connection_len=1, use_tcn=False, graph_only=False,
                  neighbour_num=4, n_frames=243):
@@ -291,6 +376,7 @@ class MotionAGFormer(nn.Module):
                                     layer_scale_init_value=layer_scale_init_value,
                                     use_adaptive_fusion=use_adaptive_fusion,
                                     use_motion_fusion=use_motion_fusion, # ===== ===== ===== [added "use_motion_fusion=False" in 20260409] ===== ===== =====
+                                    use_rwkv_temporal=use_rwkv_temporal, # ===== ===== ===== [added this line in 20260417] ===== ===== =====
                                     hierarchical=hierarchical,
                                     use_temporal_similarity=use_temporal_similarity,
                                     temporal_connection_len=temporal_connection_len,
@@ -305,6 +391,7 @@ class MotionAGFormer(nn.Module):
         ]))
 
         self.head = nn.Linear(dim_rep, dim_out)
+
 
     def forward(self, x, return_rep=False):
         """

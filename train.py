@@ -95,6 +95,9 @@ def parse_args():
     parser.add_argument('--lambda_ar', type=float, default=0.0)
     parser.add_argument('--use_motion_fusion', action='store_true',
                     help='use motion-aware fusion')
+    
+    parser.add_argument('--use_rwkv_temporal', action='store_true',
+                    help='replace temporal transformer with RWKV-style temporal block')
     # ===== ===== ===== [added as above 20260406] ===== ===== =====
 
     opts = parser.parse_args()
@@ -121,6 +124,12 @@ def make_run_tag(args):
         parts.append(f"lc{args.lambda_lc:g}")
     if getattr(args, "lambda_ls", 0.0) > 0:
         parts.append(f"ls{args.lambda_ls:g}")
+
+    if getattr(args, "use_motion_fusion", False):
+        parts.append("mf")
+
+    if getattr(args, "use_rwkv_temporal", False):
+        parts.append("rwkv")
 
     if len(parts) == 1:
         parts.append("base")
@@ -545,6 +554,8 @@ def main():
     args.lambda_ar = opts.lambda_ar
     args.use_motion_fusion = opts.use_motion_fusion
     args.use_hard_constraint = opts.use_hard_constraint
+
+    args.use_rwkv_temporal = getattr(opts, "use_rwkv_temporal", False)
 # ===== ===== ===== [added as above 20260406] ===== ===== =====
 
     train(args, opts)
