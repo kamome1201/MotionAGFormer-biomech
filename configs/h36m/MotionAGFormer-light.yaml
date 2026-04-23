@@ -3,7 +3,7 @@ learning_rate: 0.0005
 batch_size: 4 #16
 weight_decay: 0.01
 lr_decay: 0.99
-epochs: 10 #60
+epochs: 30 #60
 train_2d: False
 
 # Model

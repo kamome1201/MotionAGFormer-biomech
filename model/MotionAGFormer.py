@@ -11,6 +11,19 @@ from model.modules.tcn import MultiScaleTCN
 
 from model.modules.rwkv_block import RWKVTemporalMixer # ===== ===== ===== [added this line in 20260417] ===== ===== =====
 
+
+# ===== ===== ===== [added as follows 20260422] for adding bone-length deviation into fusion block ===== ===== =====
+H36M_PARENTS = {
+    0: -1,   # root
+    1: 0, 2: 1, 3: 2,
+    4: 0, 5: 4, 6: 5,
+    7: 0, 8: 7, 9: 8, 10: 9,
+    11: 8, 12: 11, 13: 12,
+    14: 8, 15: 14, 16: 15,
+}
+# ===== ===== ===== [added as above 20260422] for adding bone-length deviation into fusion block ===== ===== =====
+
+
 class AGFormerBlock(nn.Module):
     """
     Implementation of AGFormer block.
@@ -178,8 +191,17 @@ class MotionAGFormerBlock(nn.Module):
         #         nn.Linear(self.motion_dim, self.motion_dim),
         #     )
 
+        # if self.use_motion_fusion:
+        #     self.motion_in_dim = 2   # vel_mag, acc_mag
+        #     self.motion_dim = 8
+        #     self.motion_proj = nn.Sequential(
+        #         nn.Linear(self.motion_in_dim, self.motion_dim),
+        #         nn.GELU(),
+        #         nn.Linear(self.motion_dim, self.motion_dim),
+        #     )
+
         if self.use_motion_fusion:
-            self.motion_in_dim = 2   # vel_mag, acc_mag
+            self.motion_in_dim = 3   # vel_mag, acc_mag, bone_dev
             self.motion_dim = 8
             self.motion_proj = nn.Sequential(
                 nn.Linear(self.motion_in_dim, self.motion_dim),
@@ -231,7 +253,7 @@ class MotionAGFormerBlock(nn.Module):
                 # motion_feat = self.motion_proj(motion_mag)        # [B,T,J,motion_dim]
                 # alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
 
-                motion_feat_raw = self._compute_motion_features(x)   # [B,T,J,2]
+                motion_feat_raw = self._compute_motion_features(x)   # if the fusion block is (Δx + acceleration), input values' size are [B,T,J,2]. if the fusion block is (v + a + bone-length deviation), input values' size are [B,T,J,3]
                 motion_feat = self.motion_proj(motion_feat_raw)      # [B,T,J,motion_dim]
                 alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
 
@@ -260,26 +282,79 @@ class MotionAGFormerBlock(nn.Module):
     #     mag = torch.cat([pad, mag], dim=1)      # [B, T, J, 1]
     #     return mag
 
+    # ===== ===== ===== [this block for Motion-aware Fusion (Δx + acceleration), changed in 20260422] ===== ===== =====
+    # def _compute_motion_features(self, x):
+    #     """
+    #     x: [B, T, J, C]
+    #     return: [B, T, J, 2]
+    #         channel 0: velocity magnitude
+    #         channel 1: acceleration magnitude
+    #     """
+    #     # velocity
+    #     vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+    #     vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
+    #     vel_pad = torch.zeros_like(vel_mag[:, :1])
+    #     vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
+
+    #     # acceleration
+    #     acc = vel[:, 1:] - vel[:, :-1]                      # [B, T-2, J, C]
+    #     acc_mag = torch.norm(acc, dim=-1, keepdim=True)    # [B, T-2, J, 1]
+    #     acc_pad = torch.zeros_like(vel_mag[:, :2])         # [B, 2, J, 1]
+    #     acc_mag = torch.cat([acc_pad, acc_mag], dim=1)     # [B, T, J, 1]
+
+    #     feat = torch.cat([vel_mag, acc_mag], dim=-1)       # [B, T, J, 2]
+    #     return feat
+    # ===== ===== ===== [this block for Motion-aware Fusion (Δx + acceleration), changed in 20260422] ===== ===== =====
+
     def _compute_motion_features(self, x):
         """
         x: [B, T, J, C]
-        return: [B, T, J, 2]
+        return: [B, T, J, 3]
             channel 0: velocity magnitude
             channel 1: acceleration magnitude
+            channel 2: bone-length deviation
         """
-        # velocity
+        B, T, J, C = x.shape
+
+        # -------------------------
+        # 1) velocity magnitude
+        # -------------------------
         vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
         vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
-        vel_pad = torch.zeros_like(vel_mag[:, :1])
+        vel_pad = torch.zeros_like(vel_mag[:, :1])         # [B, 1, J, 1]
         vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
 
-        # acceleration
+        # -------------------------
+        # 2) acceleration magnitude
+        # -------------------------
         acc = vel[:, 1:] - vel[:, :-1]                      # [B, T-2, J, C]
         acc_mag = torch.norm(acc, dim=-1, keepdim=True)    # [B, T-2, J, 1]
         acc_pad = torch.zeros_like(vel_mag[:, :2])         # [B, 2, J, 1]
         acc_mag = torch.cat([acc_pad, acc_mag], dim=1)     # [B, T, J, 1]
 
-        feat = torch.cat([vel_mag, acc_mag], dim=-1)       # [B, T, J, 2]
+        # -------------------------
+        # 3) bone-length deviation
+        # -------------------------
+        bone_dev = torch.zeros(B, T, J, 1, device=x.device, dtype=x.dtype)
+
+        for j in range(J):
+            p = H36M_PARENTS[j]
+            if p < 0:
+                continue
+
+            bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+            bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
+
+            # 各サンプルでの時間平均骨長を基準長とする
+            bone_ref = bone_len[:, :1, :]
+
+            # 現在の骨長が基準長からどれだけズレているか
+            dev = torch.abs(bone_len - bone_ref)               # [B, T, 1]
+
+            bone_dev[:, :, j, :] = dev
+
+        # [B, T, J, 3]
+        feat = torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
         return feat
 
 # ===== ===== ===== [added as above 20260409] ===== ===== =====
