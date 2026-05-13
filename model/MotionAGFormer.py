@@ -200,19 +200,62 @@ class MotionAGFormerBlock(nn.Module):
         #         nn.Linear(self.motion_dim, self.motion_dim),
         #     )
 
+# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+        # if self.use_motion_fusion:
+        #     self.motion_in_dim = 3   # vel_mag, acc_mag, bone_dev
+        #     self.motion_dim = 8
+        #     self.motion_proj = nn.Sequential(
+        #         nn.Linear(self.motion_in_dim, self.motion_dim),
+        #         nn.GELU(),
+        #         nn.Linear(self.motion_dim, self.motion_dim),
+        #     )
+# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
         if self.use_motion_fusion:
-            self.motion_in_dim = 3   # vel_mag, acc_mag, bone_dev
+            # vel_mag, acc_mag, bone_dev
+            self.motion_in_dim = 3
             self.motion_dim = 8
+
+            # 既存: motion feature を fusion に渡すための小さな埋め込み
             self.motion_proj = nn.Sequential(
                 nn.Linear(self.motion_in_dim, self.motion_dim),
                 nn.GELU(),
                 nn.Linear(self.motion_dim, self.motion_dim),
             )
 
+            # 新規: biomechanical stream
+            # motion+structure raw features から独立表現を作る
+            self.biomech_stream = nn.Sequential(
+                nn.Linear(self.motion_in_dim, dim),
+                nn.GELU(),
+                nn.Linear(dim, dim),
+            )
+
+            # 既存の2-stream fusionを3-stream fusionへ拡張
+            # 入力: x_attn, x_graph, x_bio, motion_feat
+            self.fusion_mlp = nn.Sequential(
+                nn.Linear(dim * 3 + self.motion_dim, dim),
+                nn.GELU(),
+                nn.Linear(dim, 3),   # alpha, beta, gamma
+            )
+
+        elif self.use_adaptive_fusion:
+            fusion_in_dim = dim * 2
+            self.fusion = nn.Linear(fusion_in_dim, 2)
+            self._init_fusion()
+
+        else:
+            self.motion_in_dim = 0
+            self.motion_dim = 0
+
+
         if self.use_adaptive_fusion:
             fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
             self.fusion = nn.Linear(fusion_in_dim, 2)
             self._init_fusion()
+
+        self.last_fusion_weights = None # ===== ===== ===== [added in 20260429] ===== ===== =====
+
 
 # ===== ===== ===== [added as above 20260409] ===== ===== =====
 
@@ -244,25 +287,62 @@ class MotionAGFormerBlock(nn.Module):
 #            alpha = self.fusion(alpha)
 #            alpha = alpha.softmax(dim=-1)
 #            x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
+
+# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+        #elif self.use_adaptive_fusion:
+            # if self.use_motion_fusion:
+            #     #motion_mag = self._compute_motion_mag(x)
+            #     #alpha_in = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+
+            #     # motion_mag = self._compute_motion_mag(x)          # [B,T,J,1]
+            #     # motion_feat = self.motion_proj(motion_mag)        # [B,T,J,motion_dim]
+            #     # alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+
+            #     motion_feat_raw = self._compute_motion_features(x)   # if the fusion block is (Δx + acceleration), input values' size are [B,T,J,2]. if the fusion block is (v + a + bone-length deviation), input values' size are [B,T,J,3]
+            #     motion_feat = self.motion_proj(motion_feat_raw)      # [B,T,J,motion_dim]
+            #     alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+
+            # else:
+            #     alpha_in = torch.cat((x_attn, x_graph), dim=-1)
+
+            # alpha = self.fusion(alpha_in)
+            # alpha = alpha.softmax(dim=-1)
+            # x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
+
+# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
         elif self.use_adaptive_fusion:
             if self.use_motion_fusion:
-                #motion_mag = self._compute_motion_mag(x)
-                #alpha_in = torch.cat((x_attn, x_graph, motion_mag), dim=-1)
+                # [B, T, J, 3]
+                motion_feat_raw = self._compute_motion_features(x)
 
-                # motion_mag = self._compute_motion_mag(x)          # [B,T,J,1]
-                # motion_feat = self.motion_proj(motion_mag)        # [B,T,J,motion_dim]
-                # alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+                # motion embedding
+                motion_feat = self.motion_proj(motion_feat_raw)    # [B, T, J, motion_dim]
 
-                motion_feat_raw = self._compute_motion_features(x)   # if the fusion block is (Δx + acceleration), input values' size are [B,T,J,2]. if the fusion block is (v + a + bone-length deviation), input values' size are [B,T,J,3]
-                motion_feat = self.motion_proj(motion_feat_raw)      # [B,T,J,motion_dim]
-                alpha_in = torch.cat((x_attn, x_graph, motion_feat), dim=-1)
+                # biomechanical stream
+                x_bio = self.biomech_stream(motion_feat_raw)       # [B, T, J, dim]
+
+                # 3-stream fusion
+                fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
+                fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                fusion_weights = torch.softmax(fusion_logits, dim=-1)
+
+                # save for visualization
+                self.last_fusion_weights = fusion_weights.detach()
+
+                alpha = fusion_weights[..., 0:1]
+                beta  = fusion_weights[..., 1:2]
+                gamma = fusion_weights[..., 2:3]
+
+                x = alpha * x_attn + beta * x_graph + gamma * x_bio
 
             else:
+                # 既存の2-stream adaptive fusion
                 alpha_in = torch.cat((x_attn, x_graph), dim=-1)
+                alpha = self.fusion(alpha_in)
+                alpha = alpha.softmax(dim=-1)
+                x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
 
-            alpha = self.fusion(alpha_in)
-            alpha = alpha.softmax(dim=-1)
-            x = x_attn * alpha[..., 0:1] + x_graph * alpha[..., 1:2]
 # ===== ===== ===== [added as avobe 20260409] ===== ===== =====
 
         else:
@@ -345,8 +425,16 @@ class MotionAGFormerBlock(nn.Module):
             bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
             bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
 
-            # 各サンプルでの時間平均骨長を基準長とする
-            bone_ref = bone_len[:, :1, :]
+
+            # 各サンプルの最初のフレームを基準長にする
+            #bone_ref = bone_len[:, :1, :]
+
+            # 各サンプルの時間方向の平均値を基準長にする
+            #bone_ref = bone_len.mean(dim=1, keepdim=True)
+
+            # 各サンプルの時間方向の中央値を基準長にする
+            bone_ref = bone_len.median(dim=1, keepdim=True).values
+
 
             # 現在の骨長が基準長からどれだけズレているか
             dev = torch.abs(bone_len - bone_ref)               # [B, T, 1]
