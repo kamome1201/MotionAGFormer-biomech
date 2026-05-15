@@ -213,7 +213,10 @@ class MotionAGFormerBlock(nn.Module):
 
         if self.use_motion_fusion:
             # vel_mag, acc_mag, bone_dev
-            self.motion_in_dim = 3
+            # self.motion_in_dim = 3
+            
+            # vel_mag, acc_mag, bone_dev, confidence [changed in 20260513]
+            self.motion_in_dim = 4
             self.motion_dim = 8
 
             # 既存: motion feature を fusion に渡すための小さな埋め込み
@@ -249,10 +252,10 @@ class MotionAGFormerBlock(nn.Module):
             self.motion_dim = 0
 
 
-        if self.use_adaptive_fusion:
-            fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
-            self.fusion = nn.Linear(fusion_in_dim, 2)
-            self._init_fusion()
+        # if self.use_adaptive_fusion:
+        #     fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
+        #     self.fusion = nn.Linear(fusion_in_dim, 2)
+        #     self._init_fusion()
 
         self.last_fusion_weights = None # ===== ===== ===== [added in 20260429] ===== ===== =====
 
@@ -442,7 +445,25 @@ class MotionAGFormerBlock(nn.Module):
             bone_dev[:, :, j, :] = dev
 
         # [B, T, J, 3]
-        feat = torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
+        # feat = torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
+        # -------------------------
+        # 4) low-confidence score
+        # -------------------------
+        conf = x[..., 2:3]
+
+        # safety clamp
+        conf = torch.clamp(conf, 0.0, 1.0)
+
+        # low confidence -> high value
+        low_conf = 1.0 - conf
+
+        # [B,T,J,4]
+        weighted_bone_dev = bone_dev * (1.0 + low_conf)
+        feat = torch.cat(
+            [vel_mag, acc_mag, weighted_bone_dev, low_conf],
+            dim=-1
+        )
+
         return feat
 
 # ===== ===== ===== [added as above 20260409] ===== ===== =====
