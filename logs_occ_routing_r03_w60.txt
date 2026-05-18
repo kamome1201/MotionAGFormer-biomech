@@ -1,0 +1,13 @@
+/home/dlc/github_work/paperc4_work/MotionAGFormer-biomech-routing/train.py:5: UserWarning: pkg_resources is deprecated as an API. See https://setuptools.pypa.io/en/latest/pkg_resources.html. The pkg_resources package is slated for removal as early as 2025-11-30. Refrain from using this package or pin to Setuptools<81.
+  import pkg_resources
+==== Occlusion Evaluation ====
+checkpoint: checkpoint/h36m81_small_biomech3stream_routing_60ep/best_epoch.pth.tr
+mask_mode: window
+mask_ratio: 0.3
+window_len: 60
+--------------------------------
+Overall MPJPE:          86.5265 mm
+Overall P-MPJPE:        68.6351 mm
+Overall Acc. error:     2.7400 mm/s^2
+Occluded-joint MPJPE:   122.8172 mm
+Visible-joint MPJPE:    76.4177 mm

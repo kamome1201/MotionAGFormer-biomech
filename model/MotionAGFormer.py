@@ -214,6 +214,10 @@ class MotionAGFormerBlock(nn.Module):
         if self.use_motion_fusion:
             # vel_mag, acc_mag, bone_dev
             self.motion_in_dim = 3
+            
+            # vel_mag, acc_mag, bone_dev, confidence [changed in 20260513]
+            #self.motion_in_dim = 4
+            
             self.motion_dim = 8
 
             # 既存: motion feature を fusion に渡すための小さな埋め込み
@@ -249,10 +253,10 @@ class MotionAGFormerBlock(nn.Module):
             self.motion_dim = 0
 
 
-        if self.use_adaptive_fusion:
-            fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
-            self.fusion = nn.Linear(fusion_in_dim, 2)
-            self._init_fusion()
+        # if self.use_adaptive_fusion:
+        #     fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
+        #     self.fusion = nn.Linear(fusion_in_dim, 2)
+        #     self._init_fusion()
 
         self.last_fusion_weights = None # ===== ===== ===== [added in 20260429] ===== ===== =====
 
@@ -322,12 +326,50 @@ class MotionAGFormerBlock(nn.Module):
                 # biomechanical stream
                 x_bio = self.biomech_stream(motion_feat_raw)       # [B, T, J, dim]
 
+            # ===== ===== ===== [changed in 20260516 for explicit routing] ===== ===== ===== 
                 # 3-stream fusion
+                # fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
+                # fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                # fusion_weights = torch.softmax(fusion_logits, dim=-1)
+
+                # # save for visualization
+                # self.last_fusion_weights = fusion_weights.detach()
+
+                # alpha = fusion_weights[..., 0:1]
+                # beta  = fusion_weights[..., 1:2]
+                # gamma = fusion_weights[..., 2:3]
+
+                # x = alpha * x_attn + beta * x_graph + gamma * x_bio
+            # ===== ===== ===== [changed in 20260516 for explicit routing as follows] ===== ===== ===== 
+
+                # 3-stream fusion logits
                 fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
-                fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                fusion_logits = self.fusion_mlp(fusion_in)  # [B, T, J, 3]
+
+                # -------------------------
+                # explicit motion routing
+                # -------------------------
+                vel_mag  = motion_feat_raw[..., 0:1]
+                acc_mag  = motion_feat_raw[..., 1:2]
+                bone_dev = motion_feat_raw[..., 2:3]
+
+                motion_score = vel_mag + acc_mag
+                motion_score = motion_score / (motion_score.mean(dim=(1, 2), keepdim=True) + 1e-6)
+                motion_score = torch.clamp(motion_score, 0.0, 3.0)
+
+                route_strength = 0.5
+
+                # high motion -> Transformer/global stream
+                fusion_logits[..., 0:1] = fusion_logits[..., 0:1] + route_strength * motion_score
+
+                # low motion -> GCN/local stream
+                fusion_logits[..., 1:2] = fusion_logits[..., 1:2] + route_strength * (1.0 / (1.0 + motion_score))
+
+                # abnormal bone length -> biomechanical stream
+                fusion_logits[..., 2:3] = fusion_logits[..., 2:3] + route_strength * bone_dev
+
                 fusion_weights = torch.softmax(fusion_logits, dim=-1)
 
-                # save for visualization
                 self.last_fusion_weights = fusion_weights.detach()
 
                 alpha = fusion_weights[..., 0:1]
@@ -335,6 +377,8 @@ class MotionAGFormerBlock(nn.Module):
                 gamma = fusion_weights[..., 2:3]
 
                 x = alpha * x_attn + beta * x_graph + gamma * x_bio
+
+            # ===== ===== ===== [changed in 20260516 for explicit routing as above] ===== ===== ===== 
 
             else:
                 # 既存の2-stream adaptive fusion
@@ -441,8 +485,11 @@ class MotionAGFormerBlock(nn.Module):
 
             bone_dev[:, :, j, :] = dev
 
-        # [B, T, J, 3]
-        feat = torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
+        feat = torch.cat(
+            [vel_mag, acc_mag, bone_dev],
+            dim=-1
+        )
+
         return feat
 
 # ===== ===== ===== [added as above 20260409] ===== ===== =====

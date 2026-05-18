@@ -1,0 +1,174 @@
+{
+  "config": "configs/h36m/MotionAGFormer-small.yaml",
+  "checkpoint": "checkpoint/h36m81_small_biomech3stream_60ep/best_epoch.pth.tr",
+  "root_rel": true,
+  "occluded_joints": [
+    3,
+    6,
+    13,
+    16
+  ],
+  "occluded_joint_names": [
+    "RFoot",
+    "LFoot",
+    "LWrist",
+    "RWrist"
+  ],
+  "sigmas": [
+    0.0,
+    0.01,
+    0.03,
+    0.05
+  ],
+  "trials": 5,
+  "results": {
+    "0.0": {
+      "trials": [
+        {
+          "overall_mpjpe": 0.0198510960434322,
+          "occluded_mpjpe": 0.030097622165663376,
+          "visible_mpjpe": 0.016698318171418376
+        },
+        {
+          "overall_mpjpe": 0.0198510960434322,
+          "occluded_mpjpe": 0.030097622165663376,
+          "visible_mpjpe": 0.016698318171418376
+        },
+        {
+          "overall_mpjpe": 0.0198510960434322,
+          "occluded_mpjpe": 0.030097622165663376,
+          "visible_mpjpe": 0.016698318171418376
+        },
+        {
+          "overall_mpjpe": 0.0198510960434322,
+          "occluded_mpjpe": 0.030097622165663376,
+          "visible_mpjpe": 0.016698318171418376
+        },
+        {
+          "overall_mpjpe": 0.0198510960434322,
+          "occluded_mpjpe": 0.030097622165663376,
+          "visible_mpjpe": 0.016698318171418376
+        }
+      ],
+      "aggregate": {
+        "overall_mpjpe_mean": 0.0198510960434322,
+        "overall_mpjpe_std": 0.0,
+        "occluded_mpjpe_mean": 0.030097622165663373,
+        "occluded_mpjpe_std": 3.469446951953614e-18,
+        "visible_mpjpe_mean": 0.016698318171418376,
+        "visible_mpjpe_std": 0.0
+      }
+    },
+    "0.01": {
+      "trials": [
+        {
+          "overall_mpjpe": 0.021358706367512543,
+          "occluded_mpjpe": 0.03345287415302462,
+          "visible_mpjpe": 0.017637423748426414
+        },
+        {
+          "overall_mpjpe": 0.021355249815517,
+          "occluded_mpjpe": 0.0334425687065555,
+          "visible_mpjpe": 0.01763607465006687
+        },
+        {
+          "overall_mpjpe": 0.021358301526763372,
+          "occluded_mpjpe": 0.03342293704756432,
+          "visible_mpjpe": 0.017646105252896196
+        },
+        {
+          "overall_mpjpe": 0.021345507172453735,
+          "occluded_mpjpe": 0.03342361810306708,
+          "visible_mpjpe": 0.017629164633237653
+        },
+        {
+          "overall_mpjpe": 0.021359357681056415,
+          "occluded_mpjpe": 0.0334327291800744,
+          "visible_mpjpe": 0.017644473981043254
+        }
+      ],
+      "aggregate": {
+        "overall_mpjpe_mean": 0.021355424512660613,
+        "overall_mpjpe_std": 5.155613463348319e-06,
+        "occluded_mpjpe_mean": 0.03343494543805718,
+        "occluded_mpjpe_std": 1.1462764087552911e-05,
+        "visible_mpjpe_mean": 0.01763864845313408,
+        "visible_mpjpe_std": 6.12548515287552e-06
+      }
+    },
+    "0.03": {
+      "trials": [
+        {
+          "overall_mpjpe": 0.02711412212294009,
+          "occluded_mpjpe": 0.05115787381375277,
+          "visible_mpjpe": 0.019716044336005493
+        },
+        {
+          "overall_mpjpe": 0.027107325261803688,
+          "occluded_mpjpe": 0.0510923489238377,
+          "visible_mpjpe": 0.01972731754735664
+        },
+        {
+          "overall_mpjpe": 0.027120874487553483,
+          "occluded_mpjpe": 0.051221472590609836,
+          "visible_mpjpe": 0.01970530547098153
+        },
+        {
+          "overall_mpjpe": 0.027101638864863803,
+          "occluded_mpjpe": 0.05121842154336197,
+          "visible_mpjpe": 0.01968108991988831
+        },
+        {
+          "overall_mpjpe": 0.027107097467200622,
+          "occluded_mpjpe": 0.05116199833099489,
+          "visible_mpjpe": 0.01970558912769236
+        }
+      ],
+      "aggregate": {
+        "overall_mpjpe_mean": 0.02711021164087234,
+        "overall_mpjpe_std": 6.640932459013331e-06,
+        "occluded_mpjpe_mean": 0.05117042304051143,
+        "occluded_mpjpe_std": 4.740029400373929e-05,
+        "visible_mpjpe_mean": 0.019707069280384865,
+        "visible_mpjpe_std": 1.5302110875091877e-05
+      }
+    },
+    "0.05": {
+      "trials": [
+        {
+          "overall_mpjpe": 0.03296433092543372,
+          "occluded_mpjpe": 0.06910057721176634,
+          "visible_mpjpe": 0.021845485687393834
+        },
+        {
+          "overall_mpjpe": 0.03295307822042593,
+          "occluded_mpjpe": 0.0690086219045851,
+          "visible_mpjpe": 0.021859064215311298
+        },
+        {
+          "overall_mpjpe": 0.03296414360886923,
+          "occluded_mpjpe": 0.06918353004450048,
+          "visible_mpjpe": 0.021819716509155655
+        },
+        {
+          "overall_mpjpe": 0.03293143794009531,
+          "occluded_mpjpe": 0.06912837056788029,
+          "visible_mpjpe": 0.021793919201526377
+        },
+        {
+          "overall_mpjpe": 0.032952467997178984,
+          "occluded_mpjpe": 0.06909817419256326,
+          "visible_mpjpe": 0.021830711462017562
+        }
+      ],
+      "aggregate": {
+        "overall_mpjpe_mean": 0.032953091738400636,
+        "overall_mpjpe_std": 1.1981146714019266e-05,
+        "occluded_mpjpe_mean": 0.0691038547842591,
+        "occluded_mpjpe_std": 5.6677127160004775e-05,
+        "visible_mpjpe_mean": 0.021829779415080942,
+        "visible_mpjpe_std": 2.2326541236074993e-05
+      }
+    }
+  }
+}

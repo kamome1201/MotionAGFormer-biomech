@@ -70,6 +70,9 @@ def parse_args():
         action="store_true",
         help="Force root-relative evaluation regardless of config"
     )
+    
+    parser.add_argument("--use_motion_fusion", action="store_true")
+    
     return parser.parse_args()
 
 
@@ -83,7 +86,7 @@ def add_occlusion_noise(x, sigma, occ_joints):
 
     x_noisy = x.clone()
     noise = torch.randn_like(x_noisy) * sigma
-    x_noisy[:, :, occ_joints, :] += noise[:, :, occ_joints, :]
+    x_noisy[:, :, occ_joints, :2] += noise[:, :, occ_joints, :2]
     return x_noisy
 
 
@@ -142,6 +145,9 @@ def evaluate_one_sigma(model, loader, device, sigma, occ_joints, root_rel):
 def load_checkpoint_model(args, device):
     cfg = get_config(args.config)
 
+    if args.use_motion_fusion:
+        cfg.use_motion_fusion = True
+
     # ------------------------------
     # train.py で CLI から後付けしていた項目を補完
     # ------------------------------
@@ -173,7 +179,7 @@ def load_checkpoint_model(args, device):
     # checkpoint名から学習時設定を軽く復元
     ckpt_name = os.path.basename(os.path.dirname(args.checkpoint))
 
-    if "motionfusion" in ckpt_name:
+    if ("motionfusion" in ckpt_name) or ("3stream" in ckpt_name) or ("mf" in ckpt_name):
         cfg.use_motion_fusion = True
     if "rwkv" in ckpt_name:
         cfg.use_rwkv_temporal = True

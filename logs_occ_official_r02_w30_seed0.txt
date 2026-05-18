@@ -1,0 +1,11 @@
+==== Occlusion Evaluation ====
+checkpoint: checkpoint/h36m81_small_official_60ep/best_epoch.pth.tr
+mask_mode: window
+mask_ratio: 0.2
+window_len: 30
+--------------------------------
+Overall MPJPE:          57.1432 mm
+Overall P-MPJPE:        43.2011 mm
+Overall Acc. error:     1.5750 mm/s^2
+Occluded-joint MPJPE:   75.7283 mm
+Visible-joint MPJPE:    55.8435 mm
