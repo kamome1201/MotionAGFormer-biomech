@@ -325,12 +325,51 @@ class MotionAGFormerBlock(nn.Module):
                 # biomechanical stream
                 x_bio = self.biomech_stream(motion_feat_raw)       # [B, T, J, dim]
 
+            # ===== ===== ===== [changed in 20260516 for explicit routing] ===== ===== ===== 
                 # 3-stream fusion
+                # fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
+                # fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                # fusion_weights = torch.softmax(fusion_logits, dim=-1)
+
+                # # save for visualization
+                # self.last_fusion_weights = fusion_weights.detach()
+
+                # alpha = fusion_weights[..., 0:1]
+                # beta  = fusion_weights[..., 1:2]
+                # gamma = fusion_weights[..., 2:3]
+
+                # x = alpha * x_attn + beta * x_graph + gamma * x_bio
+            # ===== ===== ===== [changed in 20260516 for explicit routing as follows] ===== ===== ===== 
+
+                # 3-stream fusion logits
                 fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
-                fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                fusion_logits = self.fusion_mlp(fusion_in)  # [B, T, J, 3]
+
+                # -------------------------
+                # explicit motion + confidence routing
+                # -------------------------
+                vel_mag   = motion_feat_raw[..., 0:1]
+                acc_mag   = motion_feat_raw[..., 1:2]
+                bone_dev  = motion_feat_raw[..., 2:3]  # confidence-weighted bone deviation
+                low_conf  = motion_feat_raw[..., 3:4]
+
+                motion_score = vel_mag + acc_mag
+                motion_score = motion_score / (motion_score.mean(dim=(1, 2), keepdim=True) + 1e-6)
+                motion_score = torch.clamp(motion_score, 0.0, 3.0)
+
+                bone_score = bone_dev / (bone_dev.mean(dim=(1, 2), keepdim=True) + 1e-6)
+                bone_score = torch.clamp(bone_score, 0.0, 3.0)
+
+                route_strength = 0.5
+                conf_strength = 0.5
+
+                alpha_logit = fusion_logits[..., 0:1] + route_strength * motion_score
+                beta_logit  = fusion_logits[..., 1:2] + route_strength * (1.0 / (1.0 + motion_score))
+                gamma_logit = fusion_logits[..., 2:3] + route_strength * bone_score + conf_strength * low_conf
+
+                fusion_logits = torch.cat([alpha_logit, beta_logit, gamma_logit], dim=-1)
                 fusion_weights = torch.softmax(fusion_logits, dim=-1)
 
-                # save for visualization
                 self.last_fusion_weights = fusion_weights.detach()
 
                 alpha = fusion_weights[..., 0:1]
@@ -338,6 +377,8 @@ class MotionAGFormerBlock(nn.Module):
                 gamma = fusion_weights[..., 2:3]
 
                 x = alpha * x_attn + beta * x_graph + gamma * x_bio
+
+            # ===== ===== ===== [changed in 20260516 for explicit routing as above] ===== ===== ===== 
 
             else:
                 # 既存の2-stream adaptive fusion
@@ -392,17 +433,23 @@ class MotionAGFormerBlock(nn.Module):
     def _compute_motion_features(self, x):
         """
         x: [B, T, J, C]
-        return: [B, T, J, 3]
+        return: [B, T, J, 4]
             channel 0: velocity magnitude
             channel 1: acceleration magnitude
             channel 2: bone-length deviation
+            channel 3: low-confidence score
         """
         B, T, J, C = x.shape
+
+        coord = x[..., :2]
+        conf  = x[..., 2:3]
 
         # -------------------------
         # 1) velocity magnitude
         # -------------------------
-        vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+        #vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+        vel = coord[:, 1:] - coord[:, :-1]
+        
         vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
         vel_pad = torch.zeros_like(vel_mag[:, :1])         # [B, 1, J, 1]
         vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
@@ -425,7 +472,9 @@ class MotionAGFormerBlock(nn.Module):
             if p < 0:
                 continue
 
-            bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+            #bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+            bone_vec = coord[:, :, j, :] - coord[:, :, p, :]
+
             bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
 
 
