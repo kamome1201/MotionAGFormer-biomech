@@ -392,17 +392,23 @@ class MotionAGFormerBlock(nn.Module):
     def _compute_motion_features(self, x):
         """
         x: [B, T, J, C]
-        return: [B, T, J, 3]
+        return: [B, T, J, 4]
             channel 0: velocity magnitude
             channel 1: acceleration magnitude
             channel 2: bone-length deviation
+            channel 3: low-confidence score
         """
         B, T, J, C = x.shape
+
+        coord = x[..., :2]
+        conf  = x[..., 2:3]
 
         # -------------------------
         # 1) velocity magnitude
         # -------------------------
-        vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+        #vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+        vel = coord[:, 1:] - coord[:, :-1]
+        
         vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
         vel_pad = torch.zeros_like(vel_mag[:, :1])         # [B, 1, J, 1]
         vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
@@ -425,7 +431,9 @@ class MotionAGFormerBlock(nn.Module):
             if p < 0:
                 continue
 
-            bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+            #bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+            bone_vec = coord[:, :, j, :] - coord[:, :, p, :]
+
             bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
 
 
