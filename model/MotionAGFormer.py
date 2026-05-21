@@ -23,6 +23,157 @@ H36M_PARENTS = {
 }
 # ===== ===== ===== [added as above 20260422] for adding bone-length deviation into fusion block ===== ===== =====
 
+class ScreeningAttention(nn.Module):
+    """
+    Screening-based attention block inspired by "Screening Is Enough".
+
+    This is an adaptation for MotionAGFormer, not a full language-model Multiscreen implementation.
+    Main differences from standard softmax attention:
+      1. q and k are unit-normalized, so similarity is bounded in [-1, 1].
+      2. Trim-like thresholding assigns exactly zero relevance to dissimilar keys.
+      3. A learned distance softmask controls the effective spatial/temporal window.
+      4. Values are aggregated without softmax normalization.
+      5. TanhNorm softly bounds the output norm.
+      6. A GLU-like gate modulates the screened context.
+
+    Input/output shape is the same as model.modules.attention.Attention:
+      x: [B, T, J, C]
+      return: [B, T, J, C]
+
+    For temporal mode, screening is applied over T for each joint.
+    For spatial mode, screening is applied over J for each frame.
+    """
+
+    def __init__(self, dim, dim_out=None, num_heads=8, qkv_bias=False, qk_scale=None,
+                 attn_drop=0., proj_drop=0., mode='spatial', n_frames=243,
+                 init_acceptance_width=0.5, eps=1e-6):
+        super().__init__()
+        dim_out = dim if dim_out is None else dim_out
+        assert dim % num_heads == 0, "dim must be divisible by num_heads"
+
+        self.dim = dim
+        self.dim_out = dim_out
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.mode = mode
+        self.eps = eps
+
+        self.q_proj = nn.Linear(dim, dim, bias=qkv_bias)
+        self.k_proj = nn.Linear(dim, dim, bias=qkv_bias)
+        self.v_proj = nn.Linear(dim, dim, bias=qkv_bias)
+        self.g_proj = nn.Linear(dim, dim, bias=qkv_bias)
+        self.proj = nn.Linear(dim, dim_out)
+
+        self.attn_drop = nn.Dropout(attn_drop)
+        self.proj_drop = nn.Dropout(proj_drop)
+
+        # Learned screening window per head.
+        # For spatial mode, the natural sequence length is 17 joints.
+        # For temporal mode, it is n_frames.
+        init_window = 17.0 if mode == 'spatial' else float(n_frames)
+        init_window = max(init_window, 2.0)
+        self.log_window_minus_one = nn.Parameter(
+            torch.log(torch.full((num_heads,), init_window - 1.0))
+        )
+
+        # Learned acceptance width r in (0, 1).
+        # logit(0.5)=0, so default is r=0.5 as in the paper's initialization.
+        init_r = min(max(init_acceptance_width, 1e-4), 1.0 - 1e-4)
+        init_logit = torch.log(torch.tensor(init_r / (1.0 - init_r)))
+        self.acceptance_logit = nn.Parameter(torch.full((num_heads,), float(init_logit)))
+
+    @staticmethod
+    def _tanh_norm(x, eps=1e-6):
+        norm = torch.norm(x, dim=-1, keepdim=True)
+        scale = torch.tanh(norm) / (norm + eps)
+        return x * scale
+
+    def _distance_softmask(self, n_tokens, device, dtype):
+        """
+        Symmetric non-causal distance-aware softmask for HPE.
+        Original Multiscreen uses a causal mask for language modeling.
+        Here, HPE uses a full input sequence, so we use |i-j|.
+        Return: [1, H, N, N]
+        """
+        pos = torch.arange(n_tokens, device=device, dtype=dtype)
+        dist = torch.abs(pos[:, None] - pos[None, :])  # [N, N]
+
+        # w = exp(sw) + 1 in the paper-like parameterization.
+        w = torch.exp(self.log_window_minus_one).to(device=device, dtype=dtype) + 1.0  # [H]
+        w = w.view(1, self.num_heads, 1, 1)
+
+        d = dist.view(1, 1, n_tokens, n_tokens)
+        mask = 0.5 * (torch.cos(torch.pi * d / (w + self.eps)) + 1.0)
+        mask = torch.where(d < w, mask, torch.zeros_like(mask))
+        return mask
+
+    def forward(self, x):
+        B, T, J, C = x.shape
+
+        if self.mode == 'temporal':
+            # [B, T, J, C] -> [B, J, T, C] -> [B*J, T, C]
+            x_seq = x.transpose(1, 2).contiguous().view(B * J, T, C)
+            n_tokens = T
+            restore_shape = 'temporal'
+        elif self.mode == 'spatial':
+            # [B, T, J, C] -> [B*T, J, C]
+            x_seq = x.contiguous().view(B * T, J, C)
+            n_tokens = J
+            restore_shape = 'spatial'
+        else:
+            raise ValueError(f"Unsupported mode: {self.mode}")
+
+        q = self.q_proj(x_seq)
+        k = self.k_proj(x_seq)
+        v = self.v_proj(x_seq)
+        g = self.g_proj(x_seq)
+
+        # [BN, N, C] -> [BN, H, N, D]
+        BN = x_seq.shape[0]
+        q = q.view(BN, n_tokens, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(BN, n_tokens, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.view(BN, n_tokens, self.num_heads, self.head_dim).transpose(1, 2)
+        g = g.view(BN, n_tokens, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # Unit normalization: bounded similarity in [-1, 1]
+        q = q / (torch.norm(q, dim=-1, keepdim=True).clamp_min(self.eps))
+        k = k / (torch.norm(k, dim=-1, keepdim=True).clamp_min(self.eps))
+        v = v / (torch.norm(v, dim=-1, keepdim=True).clamp_min(self.eps))
+
+        sim = torch.matmul(q, k.transpose(-2, -1))  # [BN, H, N, N]
+        sim = torch.clamp(sim, -1.0, 1.0)
+
+        # Trim transform:
+        # alpha = max(1 - (1 - sim) / r, 0)^2
+        r = torch.sigmoid(self.acceptance_logit).to(device=x.device, dtype=x.dtype)
+        r = r.view(1, self.num_heads, 1, 1).clamp_min(self.eps)
+        relevance = torch.relu(1.0 - (1.0 - sim) / r).pow(2)
+
+        # Distance-aware softmask.
+        dist_mask = self._distance_softmask(n_tokens, x.device, x.dtype)
+        relevance = relevance * dist_mask
+        relevance = self.attn_drop(relevance)
+
+        # Aggregate values without softmax normalization.
+        out = torch.matmul(relevance, v)  # [BN, H, N, D]
+        out = self._tanh_norm(out, eps=self.eps)
+
+        # GLU-like gate: tanh(SiLU(g))
+        gate = torch.tanh(torch.nn.functional.silu(g))
+        out = out * gate
+
+        # [BN, H, N, D] -> [BN, N, C]
+        out = out.transpose(1, 2).contiguous().view(BN, n_tokens, C)
+        out = self.proj(out)
+        out = self.proj_drop(out)
+
+        if restore_shape == 'temporal':
+            out = out.view(B, J, T, self.dim_out).transpose(1, 2).contiguous()
+        else:
+            out = out.view(B, T, J, self.dim_out)
+
+        return out
+
 
 class AGFormerBlock(nn.Module):
     """
@@ -37,8 +188,10 @@ class AGFormerBlock(nn.Module):
         self.norm1 = nn.LayerNorm(dim)
         """
         if mixer_type == 'attention':
-            self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
-                                   proj_drop=drop, mode=mode)
+            # Replaced standard softmax attention with screening-based attention.
+            # This keeps the same input/output interface as Attention.
+            self.mixer = ScreeningAttention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
+                                            proj_drop=drop, mode=mode, n_frames=n_frames)
         elif mixer_type == 'graph':
             self.mixer = GCN(dim, dim,
                              num_nodes=17 if mode == 'spatial' else n_frames,
@@ -52,9 +205,16 @@ class AGFormerBlock(nn.Module):
             raise NotImplementedError("AGFormer mixer_type is either attention or graph")
         """
         # ===== ===== ===== [added as follows 20260417] ===== ===== =====
+        #if mixer_type == 'attention':
+        #    self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
+        #                           proj_drop=drop, mode=mode)
+        
         if mixer_type == 'attention':
-            self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
-                                   proj_drop=drop, mode=mode)
+            self.mixer = ScreeningAttention(
+                dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
+                proj_drop=drop, mode=mode, n_frames=n_frames
+            )
+        
         elif mixer_type == 'graph':
             self.mixer = GCN(dim, dim,
                              num_nodes=17 if mode == 'spatial' else n_frames,
@@ -214,6 +374,10 @@ class MotionAGFormerBlock(nn.Module):
         if self.use_motion_fusion:
             # vel_mag, acc_mag, bone_dev
             self.motion_in_dim = 3
+            
+            # vel_mag, acc_mag, bone_dev, confidence [changed in 20260513]
+            #self.motion_in_dim = 4
+            
             self.motion_dim = 8
 
             # 既存: motion feature を fusion に渡すための小さな埋め込み
@@ -249,10 +413,10 @@ class MotionAGFormerBlock(nn.Module):
             self.motion_dim = 0
 
 
-        if self.use_adaptive_fusion:
-            fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
-            self.fusion = nn.Linear(fusion_in_dim, 2)
-            self._init_fusion()
+        # if self.use_adaptive_fusion:
+        #     fusion_in_dim = dim * 2 + self.motion_dim if self.use_motion_fusion else dim * 2
+        #     self.fusion = nn.Linear(fusion_in_dim, 2)
+        #     self._init_fusion()
 
         self.last_fusion_weights = None # ===== ===== ===== [added in 20260429] ===== ===== =====
 
@@ -264,7 +428,8 @@ class MotionAGFormerBlock(nn.Module):
         self.fusion.weight.data.fill_(0)
         self.fusion.bias.data.fill_(0.5)
 
-    def forward(self, x):
+    # def forward(self, x):
+    def forward(self, x, motion_feat_raw=None):# ===== ===== ===== [changed as follows in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
         """
         x: tensor with shape [B, T, J, C]
         """
@@ -314,7 +479,9 @@ class MotionAGFormerBlock(nn.Module):
         elif self.use_adaptive_fusion:
             if self.use_motion_fusion:
                 # [B, T, J, 3]
-                motion_feat_raw = self._compute_motion_features(x)
+                # motion_feat_raw = self._compute_motion_features(x)
+                if motion_feat_raw is None:# ===== ===== ===== [changed as follows in 20260520] for computing raw velocity and bone_dev ===== ===== =====  
+                    raise ValueError("motion_feat_raw must be provided when use_motion_fusion=True")# ===== ===== ===== [changed as follows in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
 
                 # motion embedding
                 motion_feat = self.motion_proj(motion_feat_raw)    # [B, T, J, motion_dim]
@@ -322,12 +489,50 @@ class MotionAGFormerBlock(nn.Module):
                 # biomechanical stream
                 x_bio = self.biomech_stream(motion_feat_raw)       # [B, T, J, dim]
 
+            # ===== ===== ===== [changed in 20260516 for explicit routing] ===== ===== ===== 
                 # 3-stream fusion
+                # fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
+                # fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                # fusion_weights = torch.softmax(fusion_logits, dim=-1)
+
+                # # save for visualization
+                # self.last_fusion_weights = fusion_weights.detach()
+
+                # alpha = fusion_weights[..., 0:1]
+                # beta  = fusion_weights[..., 1:2]
+                # gamma = fusion_weights[..., 2:3]
+
+                # x = alpha * x_attn + beta * x_graph + gamma * x_bio
+            # ===== ===== ===== [changed in 20260516 for explicit routing as follows] ===== ===== ===== 
+
+                # 3-stream fusion logits
                 fusion_in = torch.cat([x_attn, x_graph, x_bio, motion_feat], dim=-1)
-                fusion_logits = self.fusion_mlp(fusion_in)         # [B, T, J, 3]
+                fusion_logits = self.fusion_mlp(fusion_in)  # [B, T, J, 3]
+
+                # -------------------------
+                # explicit motion routing
+                # -------------------------
+                vel_mag  = motion_feat_raw[..., 0:1]
+                acc_mag  = motion_feat_raw[..., 1:2]
+                bone_dev = motion_feat_raw[..., 2:3]
+
+                motion_score = vel_mag + acc_mag
+                motion_score = motion_score / (motion_score.mean(dim=(1, 2), keepdim=True) + 1e-6)
+                motion_score = torch.clamp(motion_score, 0.0, 3.0)
+
+                route_strength = 0.2 # Confirmed 0.5, 
+
+                # high motion -> Transformer/global stream
+                fusion_logits[..., 0:1] = fusion_logits[..., 0:1] + route_strength * motion_score
+
+                # low motion -> GCN/local stream
+                fusion_logits[..., 1:2] = fusion_logits[..., 1:2] + route_strength * (1.0 / (1.0 + motion_score))
+
+                # abnormal bone length -> biomechanical stream
+                fusion_logits[..., 2:3] = fusion_logits[..., 2:3] + route_strength * bone_dev
+
                 fusion_weights = torch.softmax(fusion_logits, dim=-1)
 
-                # save for visualization
                 self.last_fusion_weights = fusion_weights.detach()
 
                 alpha = fusion_weights[..., 0:1]
@@ -335,6 +540,8 @@ class MotionAGFormerBlock(nn.Module):
                 gamma = fusion_weights[..., 2:3]
 
                 x = alpha * x_attn + beta * x_graph + gamma * x_bio
+
+            # ===== ===== ===== [changed in 20260516 for explicit routing as above] ===== ===== ===== 
 
             else:
                 # 既存の2-stream adaptive fusion
@@ -386,66 +593,74 @@ class MotionAGFormerBlock(nn.Module):
     #     return feat
     # ===== ===== ===== [this block for Motion-aware Fusion (Δx + acceleration), changed in 20260422] ===== ===== =====
 
-    def _compute_motion_features(self, x):
-        """
-        x: [B, T, J, C]
-        return: [B, T, J, 3]
-            channel 0: velocity magnitude
-            channel 1: acceleration magnitude
-            channel 2: bone-length deviation
-        """
-        B, T, J, C = x.shape
-
-        # -------------------------
-        # 1) velocity magnitude
-        # -------------------------
-        vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
-        vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
-        vel_pad = torch.zeros_like(vel_mag[:, :1])         # [B, 1, J, 1]
-        vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
-
-        # -------------------------
-        # 2) acceleration magnitude
-        # -------------------------
-        acc = vel[:, 1:] - vel[:, :-1]                      # [B, T-2, J, C]
-        acc_mag = torch.norm(acc, dim=-1, keepdim=True)    # [B, T-2, J, 1]
-        acc_pad = torch.zeros_like(vel_mag[:, :2])         # [B, 2, J, 1]
-        acc_mag = torch.cat([acc_pad, acc_mag], dim=1)     # [B, T, J, 1]
-
-        # -------------------------
-        # 3) bone-length deviation
-        # -------------------------
-        bone_dev = torch.zeros(B, T, J, 1, device=x.device, dtype=x.dtype)
-
-        for j in range(J):
-            p = H36M_PARENTS[j]
-            if p < 0:
-                continue
-
-            bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
-            bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
 
 
-            # 各サンプルの最初のフレームを基準長にする
-            #bone_ref = bone_len[:, :1, :]
+    # ===== ===== ===== [changed as follows in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
+    # def _compute_motion_features(self, x):
+    #     """
+    #     x: [B, T, J, C]
+    #     return: [B, T, J, 3]
+    #         channel 0: velocity magnitude
+    #         channel 1: acceleration magnitude
+    #         channel 2: bone-length deviation
+    #     """
+    #     B, T, J, C = x.shape
 
-            # 各サンプルの時間方向の平均値を基準長にする
-            #bone_ref = bone_len.mean(dim=1, keepdim=True)
+    #     # -------------------------
+    #     # 1) velocity magnitude
+    #     # -------------------------
+    #     vel = x[:, 1:] - x[:, :-1]                          # [B, T-1, J, C]
+    #     vel_mag = torch.norm(vel, dim=-1, keepdim=True)    # [B, T-1, J, 1]
+    #     vel_pad = torch.zeros_like(vel_mag[:, :1])         # [B, 1, J, 1]
+    #     vel_mag = torch.cat([vel_pad, vel_mag], dim=1)     # [B, T, J, 1]
 
-            # 各サンプルの時間方向の中央値を基準長にする
-            bone_ref = bone_len.median(dim=1, keepdim=True).values
+    #     # -------------------------
+    #     # 2) acceleration magnitude
+    #     # -------------------------
+    #     acc = vel[:, 1:] - vel[:, :-1]                      # [B, T-2, J, C]
+    #     acc_mag = torch.norm(acc, dim=-1, keepdim=True)    # [B, T-2, J, 1]
+    #     acc_pad = torch.zeros_like(vel_mag[:, :2])         # [B, 2, J, 1]
+    #     acc_mag = torch.cat([acc_pad, acc_mag], dim=1)     # [B, T, J, 1]
+
+    #     # -------------------------
+    #     # 3) bone-length deviation
+    #     # -------------------------
+    #     bone_dev = torch.zeros(B, T, J, 1, device=x.device, dtype=x.dtype)
+
+    #     for j in range(J):
+    #         p = H36M_PARENTS[j]
+    #         if p < 0:
+    #             continue
+
+    #         bone_vec = x[:, :, j, :] - x[:, :, p, :]           # [B, T, C]
+    #         bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)  # [B, T, 1]
 
 
-            # 現在の骨長が基準長からどれだけズレているか
-            dev = torch.abs(bone_len - bone_ref)               # [B, T, 1]
+    #         # 各サンプルの最初のフレームを基準長にする
+    #         #bone_ref = bone_len[:, :1, :]
 
-            bone_dev[:, :, j, :] = dev
+    #         # 各サンプルの時間方向の平均値を基準長にする
+    #         #bone_ref = bone_len.mean(dim=1, keepdim=True)
 
-        # [B, T, J, 3]
-        feat = torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
-        return feat
+    #         # 各サンプルの時間方向の中央値を基準長にする
+    #         bone_ref = bone_len.median(dim=1, keepdim=True).values
+
+
+    #         # 現在の骨長が基準長からどれだけズレているか
+    #         dev = torch.abs(bone_len - bone_ref)               # [B, T, 1]
+
+    #         bone_dev[:, :, j, :] = dev
+
+    #     feat = torch.cat(
+    #         [vel_mag, acc_mag, bone_dev],
+    #         dim=-1
+    #     )
+
+    #     return feat
 
 # ===== ===== ===== [added as above 20260409] ===== ===== =====
+# ===== ===== ===== [changed as above in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
+
 
 
 def create_layers(dim, n_layers, mlp_ratio=4., act_layer=nn.GELU, attn_drop=0., drop_rate=0., drop_path_rate=0.,
@@ -556,16 +771,64 @@ class MotionAGFormer(nn.Module):
         self.head = nn.Linear(dim_rep, dim_out)
 
 
+    # ===== ===== ===== [added as follows in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
+    def _compute_raw_motion_features(self, x):
+        """
+        x: [B, T, J, 3]
+        channel 0,1: 2D joint coordinate
+        channel 2: confidence
+        return: [B, T, J, 3]
+        velocity magnitude, acceleration magnitude, bone-length deviation
+        """
+        B, T, J, C = x.shape
+        coord = x[..., :2]
+
+        vel = coord[:, 1:] - coord[:, :-1]
+        vel_mag = torch.norm(vel, dim=-1, keepdim=True)
+        vel_mag = torch.cat([torch.zeros_like(vel_mag[:, :1]), vel_mag], dim=1)
+
+        acc = vel[:, 1:] - vel[:, :-1]
+        acc_mag = torch.norm(acc, dim=-1, keepdim=True)
+        acc_mag = torch.cat([torch.zeros_like(vel_mag[:, :2]), acc_mag], dim=1)
+
+        bone_dev = torch.zeros(B, T, J, 1, device=x.device, dtype=x.dtype)
+
+        for j in range(J):
+            p = H36M_PARENTS[j]
+            if p < 0:
+                continue
+
+            bone_vec = coord[:, :, j, :] - coord[:, :, p, :]
+            bone_len = torch.norm(bone_vec, dim=-1, keepdim=True)
+            bone_ref = bone_len.median(dim=1, keepdim=True).values
+            dev = torch.abs(bone_len - bone_ref)
+
+            bone_dev[:, :, j, :] = dev
+
+        return torch.cat([vel_mag, acc_mag, bone_dev], dim=-1)
+    # ===== ===== ===== [added as avobe in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
+
+
     def forward(self, x, return_rep=False):
         """
         :param x: tensor with shape [B, T, J, C] (T=243, J=17, C=3)
         :param return_rep: Returns motion representation feature volume (In case of using this as backbone)
         """
+        # ===== ===== ===== [added as follows in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
+        # x = self.joints_embed(x)
+        # x = x + self.pos_embed
+
+        # for layer in self.layers:
+        #     x = layer(x)
+
+        raw_motion_feat = self._compute_raw_motion_features(x)
+
         x = self.joints_embed(x)
         x = x + self.pos_embed
 
         for layer in self.layers:
-            x = layer(x)
+            x = layer(x, motion_feat_raw=raw_motion_feat)
+        # ===== ===== ===== [added as above in 20260520] for computing raw velocity and bone_dev ===== ===== ===== 
 
         x = self.norm(x)
         x = self.rep_logit(x)
@@ -575,7 +838,7 @@ class MotionAGFormer(nn.Module):
         x = self.head(x)
 
         return x
-
+    
 
 def _test():
     from torchprofile import profile_macs
