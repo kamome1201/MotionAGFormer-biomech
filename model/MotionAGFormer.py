@@ -10,7 +10,7 @@ from model.modules.mlp import MLP
 from model.modules.tcn import MultiScaleTCN
 
 from model.modules.rwkv_block import RWKVTemporalMixer # ===== ===== ===== [added this line in 20260417] ===== ===== =====
-
+from model.modules.screening_tile import MotionGatedScreening # ===== ===== ===== [Added for MotionAGFormer-multiscreen in 20260521] ===== ===== =====
 
 # ===== ===== ===== [added as follows 20260422] for adding bone-length deviation into fusion block ===== ===== =====
 H36M_PARENTS = {
@@ -209,12 +209,17 @@ class AGFormerBlock(nn.Module):
         #    self.mixer = Attention(dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
         #                           proj_drop=drop, mode=mode)
         
-        if mixer_type == 'attention':
-            self.mixer = ScreeningAttention(
-                dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
-                proj_drop=drop, mode=mode, n_frames=n_frames
-            )
+        #if mixer_type == 'attention':
+            # self.mixer = ScreeningAttention(
+            #     dim, dim, num_heads, qkv_bias, qk_scale, attn_drop,
+            #     proj_drop=drop, mode=mode, n_frames=n_frames
+            # )
         
+        if mixer_type == 'attention':
+            self.mixer = MotionGatedScreening(
+                dim, dim, num_heads=num_heads, mode=mode, n_frames=n_frames
+            )
+
         elif mixer_type == 'graph':
             self.mixer = GCN(dim, dim,
                              num_nodes=17 if mode == 'spatial' else n_frames,
